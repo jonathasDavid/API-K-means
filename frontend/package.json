@@ -1,0 +1,8 @@
+{
+  "name": "frontend-geo-cities",
+  "version": "1.0.0",
+  "description": "Frontend para API de Cidades com K-means",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
