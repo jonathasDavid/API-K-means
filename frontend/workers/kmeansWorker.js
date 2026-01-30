@@ -1,7 +1,33 @@
 /**
  * K-means Worker - Algoritmo de agrupamento paralelizado
- * Implementação explícita do K-means
+ * Implementação explícita do K-means com validações e métricas
  */
+
+// ===================================================================
+// Validações
+// ===================================================================
+
+/**
+ * Valida os parâmetros de entrada do K-means
+ * @throws {Error} Se os parâmetros forem inválidos
+ */
+const validateInput = (cities, k) => {
+  if (!cities || cities.length === 0) {
+    throw new Error('Nenhuma cidade fornecida para clusterização');
+  }
+  
+  if (k < 2) {
+    throw new Error('O número de clusters (K) deve ser pelo menos 2');
+  }
+  
+  if (k > cities.length) {
+    throw new Error(`Número de clusters (${k}) maior que cidades disponíveis (${cities.length})`);
+  }
+};
+
+// ===================================================================
+// Funções de Distância
+// ===================================================================
 
 /**
  * Calcula distância euclidiana entre cidade e centróide
@@ -77,8 +103,9 @@ const assignClusters = (cities, centroids) => {
 
 /**
  * Recalcula centroides baseado nas atribuições
+ * @param {Array} oldCentroids - Centroides anteriores (para manter órfãos)
  */
-const updateCentroids = (cities, assignments, k) => {
+const updateCentroids = (cities, assignments, k, oldCentroids = []) => {
   const newCentroids = [];
   
   for (let i = 0; i < k; i++) {
@@ -91,13 +118,17 @@ const updateCentroids = (cities, assignments, k) => {
         pop: clusterCities.reduce((sum, c) => sum + c.normalizedPop, 0) / clusterCities.length
       });
     } else {
-      // Cluster vazio - reinicializar com cidade aleatória
-      const randomCity = cities[Math.floor(Math.random() * cities.length)];
-      newCentroids.push({
-        lat: randomCity.normalizedLat,
-        lon: randomCity.normalizedLon,
-        pop: randomCity.normalizedPop
-      });
+      // Cluster vazio - tentar manter centroid antigo, senão reinicializar
+      if (oldCentroids[i]) {
+        newCentroids.push(oldCentroids[i]);
+      } else {
+        const randomCity = cities[Math.floor(Math.random() * cities.length)];
+        newCentroids.push({
+          lat: randomCity.normalizedLat,
+          lon: randomCity.normalizedLon,
+          pop: randomCity.normalizedPop
+        });
+      }
     }
   }
   
@@ -119,10 +150,76 @@ const hasConverged = (oldCentroids, newCentroids, threshold = 0.0001) => {
   return true;
 };
 
+// ===================================================================
+// Métricas de Qualidade
+// ===================================================================
+
+/**
+ * Calcula inertia (Within-Cluster Sum of Squares)
+ * Menor é melhor - indica compactação dos clusters
+ * @param {Array} cities - Cidades com atribuições
+ * @param {Array} assignments - Atribuições de cluster
+ * @param {Array} centroids - Centroides finais
+ * @returns {number} Inertia total
+ */
+const calculateInertia = (cities, assignments, centroids) => {
+  return cities.reduce((total, city, index) => {
+    const centroid = centroids[assignments[index]];
+    const dist = euclideanDistance(city, centroid);
+    return total + (dist * dist);
+  }, 0);
+};
+
+/**
+ * Calcula coesão média de cada cluster
+ * @param {Array} cities - Cidades
+ * @param {Array} assignments - Atribuições
+ * @param {Array} centroids - Centroides
+ * @param {number} k - Número de clusters
+ * @returns {Array} Coesão de cada cluster
+ */
+const calculateClusterCohesion = (cities, assignments, centroids, k) => {
+  const cohesions = [];
+  
+  for (let i = 0; i < k; i++) {
+    const clusterCities = cities.filter((_, index) => assignments[index] === i);
+    
+    if (clusterCities.length === 0) {
+      cohesions.push(0);
+    } else {
+      const avgDist = clusterCities.reduce((sum, city) => {
+        return sum + euclideanDistance(city, centroids[i]);
+      }, 0) / clusterCities.length;
+      cohesions.push(avgDist);
+    }
+  }
+  
+  return cohesions;
+};
+
+/**
+ * Conta cidades por cluster
+ * @param {Array} assignments - Atribuições
+ * @param {number} k - Número de clusters
+ * @returns {Array} Contagem por cluster
+ */
+const countByCluster = (assignments, k) => {
+  const counts = new Array(k).fill(0);
+  assignments.forEach(cluster => counts[cluster]++);
+  return counts;
+};
+
+// ===================================================================
+// Algoritmo Principal
+// ===================================================================
+
 /**
  * Executa algoritmo K-means completo
  */
 const kmeans = (cities, k, maxIterations) => {
+  // Validar entrada
+  validateInput(cities, k);
+  
   let centroids = initializeCentroids(cities, k);
   let assignments = [];
   let iteration = 0;
@@ -131,8 +228,8 @@ const kmeans = (cities, k, maxIterations) => {
     // Atribuir clusters
     assignments = assignClusters(cities, centroids);
     
-    // Calcular novos centroides
-    const newCentroids = updateCentroids(cities, assignments, k);
+    // Calcular novos centroides (passando os antigos para tratamento de órfãos)
+    const newCentroids = updateCentroids(cities, assignments, k, centroids);
     
     // Reportar progresso
     self.postMessage({
@@ -142,6 +239,7 @@ const kmeans = (cities, k, maxIterations) => {
     
     // Verificar convergência
     if (hasConverged(centroids, newCentroids)) {
+      centroids = newCentroids;
       break;
     }
     
@@ -149,7 +247,21 @@ const kmeans = (cities, k, maxIterations) => {
     iteration++;
   }
   
-  return { assignments, iterations: iteration + 1 };
+  // Calcular métricas de qualidade
+  const inertia = calculateInertia(cities, assignments, centroids);
+  const cohesion = calculateClusterCohesion(cities, assignments, centroids, k);
+  const clusterSizes = countByCluster(assignments, k);
+  
+  return { 
+    assignments, 
+    iterations: iteration + 1,
+    converged: iteration < maxIterations,
+    metrics: {
+      inertia,
+      cohesion,
+      clusterSizes
+    }
+  };
 };
 
 // Handler de mensagens
@@ -162,12 +274,14 @@ self.onmessage = (e) => {
     self.postMessage({
       type: 'complete',
       clusters: result.assignments,
-      iterations: result.iterations
+      iterations: result.iterations,
+      converged: result.converged,
+      metrics: result.metrics
     });
   } catch (error) {
     self.postMessage({
       type: 'error',
-      message: error.message
+      message: error.message  
     });
   }
 };
