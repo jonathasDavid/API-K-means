@@ -342,7 +342,7 @@ const updateMemoryStatus = () => {
   }
 };
 
-// ==================== INICIAR (Baixar da API → Memória) ====================
+// ==================== INICIAR (Baixar da API → Memória) — 4 Workers Paralelos ====================
 
 const iniciarDownload = async () => {
   const statusEl = document.getElementById('kmeans-status');
@@ -353,60 +353,150 @@ const iniciarDownload = async () => {
 
   btnIniciar.disabled = true;
   progressContainer.style.display = 'flex';
-  
+
+  const NUM_WORKERS = 4;
   const TARGET_CITIES = 10000;
   const BATCH_SIZE = 10; // Buscar de 10 em 10 (requisito do professor)
-  
-  statusEl.textContent = `Baixando ${TARGET_CITIES} cidades da API GeoDB (10 em 10)...`;
+  const RATE_LIMIT_DELAY = 1100; // 1.1s entre requisições (rate limit da API)
+  const totalPages = Math.ceil(TARGET_CITIES / BATCH_SIZE);
 
-  // Usar worker com paginação por cursor
-  const worker = new Worker('workers/fetchWorker.js');
+  statusEl.textContent = `Iniciando ${NUM_WORKERS} Workers paralelos para baixar ${TARGET_CITIES} cidades (10 em 10)...`;
 
-  return new Promise((resolve, reject) => {
-    worker.onmessage = (e) => {
-      if (e.data.type === 'progress') {
-        const progress = Math.min(Math.round((e.data.total / TARGET_CITIES) * 100), 100);
-        progressFill.style.width = `${progress}%`;
-        progressText.textContent = `${progress}% (${e.data.total} cidades)`;
-        statusEl.textContent = `Página ${e.data.page}: ${e.data.total} cidades baixadas...`;
-      } else if (e.data.type === 'complete') {
-        const cities = e.data.cities;
-        
-        // Guardar na memória (appState)
-        appState.set('allCities', cities);
-        
-        statusEl.textContent = `✅ ${cities.length} cidades baixadas e guardadas na memória!`;
-        updateMemoryStatus();
-        
-        btnIniciar.disabled = false;
-        progressContainer.style.display = 'none';
-        worker.terminate();
-        resolve(cities);
-      } else if (e.data.type === 'error') {
-        statusEl.textContent = `❌ Erro: ${e.data.message}`;
-        btnIniciar.disabled = false;
-        progressContainer.style.display = 'none';
-        worker.terminate();
-        reject(new Error(e.data.message));
-      }
-    };
+  // ───── Distribuir offsets entre os Workers (intercalados) ─────
+  // Worker 0: offsets [0, 40, 80, 120, ...]
+  // Worker 1: offsets [10, 50, 90, 130, ...]
+  // Worker 2: offsets [20, 60, 100, 140, ...]
+  // Worker 3: offsets [30, 70, 110, 150, ...]
+  const workerOffsets = Array.from({ length: NUM_WORKERS }, () => []);
+  for (let page = 0; page < totalPages; page++) {
+    workerOffsets[page % NUM_WORKERS].push(page * BATCH_SIZE);
+  }
 
-    worker.onerror = (error) => {
-      statusEl.textContent = `❌ Erro no worker: ${error.message}`;
+  const workers = [];
+  const allCities = [];
+  let completedWorkers = 0;
+  let totalAvailable = Infinity;
+  let finished = false;
+
+  // ───── Fila centralizada (respeita rate limit da API) ─────
+  const fetchQueue = [];
+  let isProcessingQueue = false;
+
+  const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+  const processQueue = async () => {
+    if (isProcessingQueue) return;
+    isProcessingQueue = true;
+
+    while (fetchQueue.length > 0 && !finished) {
+      const { workerId: wId } = fetchQueue.shift();
+      // Aprovar a requisição — o Worker pode buscar agora
+      workers[wId].postMessage({ type: 'fetchApproved' });
+      // Aguardar rate limit antes de aprovar a próxima
+      await delay(RATE_LIMIT_DELAY);
+    }
+
+    isProcessingQueue = false;
+  };
+
+  // ───── Lógica principal com Promise ─────
+  return new Promise((resolve) => {
+    const finalize = () => {
+      if (finished) return;
+      finished = true;
+
+      const finalCities = allCities.slice(0, TARGET_CITIES);
+      appState.set('allCities', finalCities);
+
+      statusEl.textContent = `✅ ${finalCities.length} cidades baixadas com ${NUM_WORKERS} Workers paralelos!`;
+      updateMemoryStatus();
+
       btnIniciar.disabled = false;
       progressContainer.style.display = 'none';
-      worker.terminate();
-      reject(error);
+
+      // Parar e terminar todos os workers
+      workers.forEach(w => {
+        w.postMessage({ type: 'stop' });
+        w.terminate();
+      });
+
+      resolve(finalCities);
     };
 
-    // Iniciar carregamento via REST
-    worker.postMessage({
-      apiUrl: GEODB_REST_URL,
-      limit: BATCH_SIZE,
-      targetCount: TARGET_CITIES
-    });
+    // ───── Criar os 4 Workers ─────
+    for (let i = 0; i < NUM_WORKERS; i++) {
+      const worker = new Worker('workers/fetchWorker.js');
+      workers.push(worker);
+
+      worker.onmessage = (e) => {
+        const msg = e.data;
+
+        switch (msg.type) {
+          case 'requestFetch':
+            // Worker pede permissão — entrar na fila centralizada
+            fetchQueue.push({ workerId: msg.workerId });
+            processQueue();
+            break;
+
+          case 'pageResult':
+            // Worker completou uma página
+            if (msg.cities.length > 0) {
+              allCities.push(...msg.cities);
+            }
+
+            if (msg.totalAvailable) {
+              totalAvailable = msg.totalAvailable;
+            }
+
+            // Atualizar progresso
+            const effectiveTarget = Math.min(TARGET_CITIES, totalAvailable);
+            const progress = Math.min(Math.round((allCities.length / effectiveTarget) * 100), 100);
+            progressFill.style.width = `${progress}%`;
+            progressText.textContent = `${progress}% (${allCities.length} cidades)`;
+            statusEl.textContent = `Worker ${msg.workerId + 1} → offset ${msg.offset} | Total: ${allCities.length} cidades`;
+
+            // Verificar se atingiu o alvo
+            if (allCities.length >= TARGET_CITIES) {
+              finalize();
+            }
+            break;
+
+          case 'workerComplete':
+            completedWorkers++;
+            statusEl.textContent = `Worker ${msg.workerId + 1} finalizado (${completedWorkers}/${NUM_WORKERS})`;
+
+            // Se todos os workers terminaram, finalizar
+            if (completedWorkers === NUM_WORKERS) {
+              finalize();
+            }
+            break;
+
+          case 'error':
+            console.error(`Worker ${msg.workerId + 1} erro no offset ${msg.offset}:`, msg.message);
+            statusEl.textContent = `⚠️ Worker ${msg.workerId + 1} erro no offset ${msg.offset}: ${msg.message}`;
+            break;
+        }
+      };
+
+      worker.onerror = (error) => {
+        console.error(`Worker ${i + 1} erro geral:`, error.message);
+      };
+    }
+
+    // ───── Inicializar todos os Workers com seus offsets ─────
+    for (let i = 0; i < NUM_WORKERS; i++) {
+      workers[i].postMessage({
+        type: 'init',
+        workerId: i,
+        apiUrl: GEODB_REST_URL,
+        limit: BATCH_SIZE,
+        offsets: workerOffsets[i]
+      });
+    }
   }).catch(error => {
     console.error('Erro ao baixar cidades:', error);
+    btnIniciar.disabled = false;
+    progressContainer.style.display = 'none';
   });
 };
 
