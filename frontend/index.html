@@ -15,21 +15,22 @@
     <!-- Painel 1: Resultados da API -->
     <section class="panel" id="results-panel">
       <div class="panel-header">
-        <h2>📍 Resultados da API</h2>
+        <h2>📍 Resultados da API GeoDB</h2>
         <div class="controls">
-          <input type="text" id="search-name" placeholder="Buscar por nome da cidade...">
-          <button id="btn-search">Buscar</button>
+          <button id="btn-fetch-cities" class="btn-primary">🔍 Buscar Cidades</button>
+          <input type="text" id="search-name" placeholder="Filtrar por nome...">
+          <button id="btn-search">Filtrar</button>
         </div>
       </div>
       
       <div class="cities-list" id="cities-list">
-        <!-- Cidades serão inseridas aqui -->
+        <p class="empty-message">Clique em "Buscar Cidades" para carregar as primeiras 10 cidades da API.</p>
       </div>
       
       <div class="pagination">
         <button id="btn-prev" disabled>← Anterior</button>
-        <span id="page-info">Página 1</span>
-        <button id="btn-next">Próxima →</button>
+        <span id="page-info">Página 0 de 0</span>
+        <button id="btn-next" disabled>Próxima →</button>
       </div>
       
       <div class="loading" id="loading" style="display: none;">
@@ -50,6 +51,8 @@
       
       <button id="btn-clear-selected" class="btn-danger">Limpar Seleção</button>
     </section>
+
+    
   </main>
 
   <!-- Seção K-means -->
@@ -62,14 +65,33 @@
         <input type="number" id="num-clusters" min="2" max="20" value="5">
       </div>
       
-      <button id="btn-load-all" class="btn-primary">
-        📥 Carregar Todas as Cidades (~10.000)
-      </button>
+      <div class="btn-group">
+        <button id="btn-iniciar" class="btn-success" title="Baixar da API e guardar na memória">
+          🌐 Iniciar
+        </button>
+        
+        <button id="btn-salvar" class="btn-primary" disabled title="Salvar da memória para arquivo JSON">
+          💾 Salvar
+        </button>
+        
+        <button id="btn-carregar" class="btn-warning" title="Carregar um arquivo JSON para a memória">
+          📂 Carregar
+        </button>
+        <input type="file" id="file-input-json" accept=".json" style="display: none;">
+        
+        <button id="btn-lixo" class="btn-danger" disabled title="Limpar dados da memória">
+          🗑️ Lixo
+        </button>
+      </div>
       
-      <button id="btn-run-kmeans" class="btn-success" disabled>
-        ▶️ Executar K-means
-      </button>
+      <div class="btn-group">
+        <button id="btn-run-kmeans" class="btn-success" disabled>
+          ▶️ Executar K-means (K workers)
+        </button>
+      </div>
     </div>
+    
+    <div id="memory-status" class="json-status"></div>
     
     <div class="progress-container" id="progress-container" style="display: none;">
       <div class="progress-bar">
@@ -88,6 +110,19 @@
       <!-- Clusters serão exibidos aqui -->
     </div>
   </section>
+
+  <!-- Modal de cidades do cluster -->
+  <div class="modal-overlay" id="modal-overlay" style="display: none;">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="modal-title">Cluster</h3>
+        <button class="modal-close" id="modal-close">&times;</button>
+      </div>
+      <div class="modal-body" id="modal-body">
+        <!-- Cidades serão listadas aqui -->
+      </div>
+    </div>
+  </div>
 
   <script src="app.js" type="module"></script>
 </body>

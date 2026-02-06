@@ -1,19 +1,17 @@
 /**
- * Aplicação Principal - API Geo Cidades
- * Consumo assíncrono, Web Workers e K-means paralelizado
+ * Aplicação Principal - GeoDB Cities API
+ * Consumo assíncrono via GraphQL, Web Workers e K-means paralelizado
  */
 
 // ==================== CONFIGURAÇÃO ====================
-// Para uso LOCAL: deixe como localhost
-// Para uso em REDE: troque pelo seu IP do Radmin VPN (ex: 'http://26.123.45.67:3000')
 const API_BASE_URL = 'http://localhost:3000';
+const GEODB_REST_URL = `${API_BASE_URL}/geodb/cities-proxy`;
 const ITEMS_PER_PAGE = 10;
 
 // ==================== ESTADO DA APLICAÇÃO ====================
-// Usando closure para encapsular estado (evita variáveis globais mutáveis)
 const createState = () => {
   let state = {
-    currentOffset: 0,
+    currentPage: 0,  // Começa em 0 (nenhuma página carregada)
     totalCount: 0,
     selectedCities: [],
     allCities: [],
@@ -31,20 +29,56 @@ const createState = () => {
 
 const appState = createState();
 
+// ==================== PERSISTÊNCIA LOCALSTORAGE ====================
+
+const STORAGE_KEY = 'selectedCities';
+const ALL_CITIES_KEY = 'allCitiesData';
+
+const saveToLocalStorage = (cities) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cities));
+  } catch (error) {
+    console.error('Erro ao salvar no localStorage:', error);
+  }
+};
+
+const loadFromLocalStorage = () => {
+  try {
+    const data = localStorage.getItem(STORAGE_KEY);
+    return data ? JSON.parse(data) : [];
+  } catch (error) {
+    console.error('Erro ao carregar do localStorage:', error);
+    return [];
+  }
+};
+
+const saveAllCitiesToStorage = (cities) => {
+  try {
+    localStorage.setItem(ALL_CITIES_KEY, JSON.stringify(cities));
+  } catch (error) {
+    console.error('Erro ao salvar cidades (pode ser muito grande):', error);
+  }
+};
+
+const loadAllCitiesFromStorage = () => {
+  try {
+    const data = localStorage.getItem(ALL_CITIES_KEY);
+    return data ? JSON.parse(data) : null;
+  } catch (error) {
+    console.error('Erro ao carregar cidades:', error);
+    return null;
+  }
+};
+
 // ==================== FUNÇÕES PURAS (UTILITÁRIOS) ====================
 
-/**
- * Formata população para exibição
- */
 const formatPopulation = (pop) => {
+  if (!pop) return 'N/A';
   if (pop >= 1000000) return `${(pop / 1000000).toFixed(1)}M`;
   if (pop >= 1000) return `${(pop / 1000).toFixed(1)}K`;
   return pop.toString();
 };
 
-/**
- * Cria HTML de um card de cidade
- */
 const createCityCardHTML = (city, isSelected = false) => {
   const buttonClass = isSelected ? 'btn-remove' : 'btn-select';
   const buttonText = isSelected ? 'Remover' : 'Selecionar';
@@ -56,7 +90,7 @@ const createCityCardHTML = (city, isSelected = false) => {
         <div class="city-name">${city.name}</div>
         <div class="city-details">
           ${city.country} | Pop: ${formatPopulation(city.population)} | 
-          Lat: ${city.latitude.toFixed(2)}, Lon: ${city.longitude.toFixed(2)}
+          Lat: ${city.latitude?.toFixed(2) || 'N/A'}, Lon: ${city.longitude?.toFixed(2) || 'N/A'}
         </div>
       </div>
       <button class="${buttonClass}" data-action="${buttonAction}" data-id="${city.id}">
@@ -66,40 +100,55 @@ const createCityCardHTML = (city, isSelected = false) => {
   `;
 };
 
-// ==================== FUNÇÕES ASSÍNCRONAS (API) ====================
+// ==================== FUNÇÕES ASSÍNCRONAS (API REST) ====================
 
-/**
- * Busca cidades da API de forma assíncrona
- */
 const fetchCities = async (params = {}) => {
+  const limit = params.limit || ITEMS_PER_PAGE;
+  const offset = params.offset || 0;
+  const namePrefix = params.namePrefix || '';
+
   const queryParams = new URLSearchParams({
-    offset: params.offset || 0,
-    limit: params.limit || ITEMS_PER_PAGE,
-    ...params
+    limit: limit.toString(),
+    offset: offset.toString(),
+    ...(namePrefix && { namePrefix })
   });
 
-  const response = await fetch(`${API_BASE_URL}/geo/cities?${queryParams}`);
+  const response = await fetch(`${GEODB_REST_URL}?${queryParams}`);
   
   if (!response.ok) {
     throw new Error(`Erro na API: ${response.status}`);
   }
 
-  return response.json();
-};
+  const result = await response.json();
 
-/**
- * Busca metadata da API
- */
-const fetchMetadata = async () => {
-  const response = await fetch(`${API_BASE_URL}/geo/metadata`);
-  return response.json();
+  if (result.errors) {
+    throw new Error(result.errors[0].message);
+  }
+
+  // Mapear para formato consistente
+  const cities = (result.data || []).map(place => ({
+    id: String(place.id),
+    name: place.name || place.city,
+    latitude: place.latitude,
+    longitude: place.longitude,
+    population: place.population || 0,
+    country: place.country || 'Desconhecido'
+  }));
+
+  const totalCount = result.metadata?.totalCount || 0;
+
+  return {
+    data: cities,
+    metadata: {
+      totalCount: totalCount,
+      currentOffset: offset,
+      hasNextPage: (offset + limit) < totalCount
+    }
+  };
 };
 
 // ==================== FUNÇÕES DE RENDERIZAÇÃO ====================
 
-/**
- * Renderiza lista de cidades no painel de resultados
- */
 const renderCitiesList = (cities) => {
   const container = document.getElementById('cities-list');
   const selectedIds = appState.get('selectedCities').map(c => c.id);
@@ -109,9 +158,6 @@ const renderCitiesList = (cities) => {
     .join('');
 };
 
-/**
- * Renderiza cidades selecionadas
- */
 const renderSelectedCities = () => {
   const container = document.getElementById('selected-list');
   const selected = appState.get('selectedCities');
@@ -123,23 +169,24 @@ const renderSelectedCities = () => {
     : '<p style="color: #95a5a6; text-align: center;">Nenhuma cidade selecionada</p>';
 };
 
-/**
- * Atualiza informações de paginação
- */
 const updatePagination = () => {
-  const offset = appState.get('currentOffset');
+  const currentPage = appState.get('currentPage');
   const total = appState.get('totalCount');
-  const currentPage = Math.floor(offset / ITEMS_PER_PAGE) + 1;
   const totalPages = Math.ceil(total / ITEMS_PER_PAGE);
 
+  // Se não há cidades carregadas, mostrar estado inicial
+  if (total === 0) {
+    document.getElementById('page-info').textContent = 'Página 0 de 0';
+    document.getElementById('btn-prev').disabled = true;
+    document.getElementById('btn-next').disabled = true;
+    return;
+  }
+
   document.getElementById('page-info').textContent = `Página ${currentPage} de ${totalPages}`;
-  document.getElementById('btn-prev').disabled = offset === 0;
-  document.getElementById('btn-next').disabled = offset + ITEMS_PER_PAGE >= total;
+  document.getElementById('btn-prev').disabled = currentPage === 1;
+  document.getElementById('btn-next').disabled = currentPage >= totalPages;
 };
 
-/**
- * Mostra/esconde loading
- */
 const setLoading = (isLoading) => {
   document.getElementById('loading').style.display = isLoading ? 'block' : 'none';
   document.getElementById('cities-list').style.opacity = isLoading ? '0.5' : '1';
@@ -147,36 +194,33 @@ const setLoading = (isLoading) => {
 
 // ==================== HANDLERS DE EVENTOS ====================
 
-/**
- * Carrega e exibe cidades
- */
 const loadCities = async () => {
   setLoading(true);
   
   try {
     const namePrefix = document.getElementById('search-name').value;
+    const currentPage = appState.get('currentPage');
+    const offset = (currentPage - 1) * ITEMS_PER_PAGE;
 
     const result = await fetchCities({
-      offset: appState.get('currentOffset'),
+      offset: offset,
       limit: ITEMS_PER_PAGE,
       namePrefix: namePrefix || undefined
     });
 
     appState.set('totalCount', result.metadata.totalCount);
+    
     renderCitiesList(result.data);
     updatePagination();
   } catch (error) {
     console.error('Erro ao carregar cidades:', error);
     document.getElementById('cities-list').innerHTML = 
-      `<p style="color: red;">Erro ao carregar cidades. Verifique se a API está rodando.</p>`;
+      `<p style="color: red;">Erro ao carregar cidades: ${error.message}</p>`;
   } finally {
     setLoading(false);
   }
 };
 
-/**
- * Handler para selecionar/remover cidade
- */
 const handleCityAction = (event) => {
   const button = event.target.closest('button[data-action]');
   if (!button) return;
@@ -186,7 +230,6 @@ const handleCityAction = (event) => {
   const selected = appState.get('selectedCities');
 
   if (action === 'select') {
-    // Buscar cidade na lista atual ou em allCities
     const citiesList = document.getElementById('cities-list');
     const cityCard = citiesList.querySelector(`[data-id="${cityId}"]`);
     
@@ -194,170 +237,255 @@ const handleCityAction = (event) => {
       const cityName = cityCard.querySelector('.city-name').textContent;
       const cityDetails = cityCard.querySelector('.city-details').textContent;
       
-      // Extrair dados do card (forma simplificada)
-      const cityData = { id: cityId, name: cityName, details: cityDetails };
+      // Extrair dados do card
+      const cityData = { 
+        id: cityId, 
+        name: cityName, 
+        details: cityDetails,
+        latitude: parseFloat(cityDetails.match(/Lat: ([\d.-]+)/)?.[1]) || 0,
+        longitude: parseFloat(cityDetails.match(/Lon: ([\d.-]+)/)?.[1]) || 0,
+        population: 0,
+        country: cityDetails.split('|')[0].trim()
+      };
       
-      // Buscar dados completos da API se necessário
-      fetchCityAndSelect(cityId);
-    }
-  } else if (action === 'remove') {
-    appState.set('selectedCities', selected.filter(c => c.id !== cityId));
-    renderSelectedCities();
-    loadCities(); // Atualizar lista principal para refletir mudança
-  }
-};
-
-/**
- * Busca cidade por ID e adiciona à seleção
- */
-const fetchCityAndSelect = async (cityId) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/geo/cities/${cityId}`);
-    const result = await response.json();
-    
-    if (result.data) {
-      const selected = appState.get('selectedCities');
       if (!selected.find(c => c.id === cityId)) {
-        appState.set('selectedCities', [...selected, result.data]);
+        const newSelected = [...selected, cityData];
+        appState.set('selectedCities', newSelected);
+        saveToLocalStorage(newSelected);
         renderSelectedCities();
         loadCities();
       }
     }
-  } catch (error) {
-    console.error('Erro ao buscar cidade:', error);
-  }
-};
-
-/**
- * Navegar para página anterior
- */
-const prevPage = () => {
-  const offset = appState.get('currentOffset');
-  if (offset > 0) {
-    appState.set('currentOffset', offset - ITEMS_PER_PAGE);
+  } else if (action === 'remove') {
+    const newSelected = selected.filter(c => c.id !== cityId);
+    appState.set('selectedCities', newSelected);
+    saveToLocalStorage(newSelected);
+    renderSelectedCities();
     loadCities();
   }
 };
 
 /**
- * Navegar para próxima página
+ * Busca as primeiras 10 cidades (página 1)
+ * Chamado quando o usuário clica no botão "Buscar Cidades"
  */
-const nextPage = () => {
-  const offset = appState.get('currentOffset');
-  const total = appState.get('totalCount');
-  if (offset + ITEMS_PER_PAGE < total) {
-    appState.set('currentOffset', offset + ITEMS_PER_PAGE);
-    loadCities();
-  }
-};
-
-/**
- * Buscar com filtros
- */
-const search = () => {
-  appState.set('currentOffset', 0);
+const fetchFirstPage = () => {
+  // Reset completo da paginação
+  appState.set('currentPage', 1);
   loadCities();
 };
 
-/**
- * Limpar seleção
- */
+const prevPage = () => {
+  const currentPage = appState.get('currentPage');
+  if (currentPage > 1) {
+    appState.set('currentPage', currentPage - 1);
+    loadCities();
+  }
+};
+
+const nextPage = () => {
+  const currentPage = appState.get('currentPage');
+  const totalPages = Math.ceil(appState.get('totalCount') / ITEMS_PER_PAGE);
+  if (currentPage < totalPages) {
+    appState.set('currentPage', currentPage + 1);
+    loadCities();
+  }
+};
+
+const search = () => {
+  // Reset paginação ao buscar
+  appState.set('currentPage', 1);
+  loadCities();
+};
+
 const clearSelection = () => {
   appState.set('selectedCities', []);
+  saveToLocalStorage([]);
   renderSelectedCities();
-  loadCities();
+  
+  // Atualizar lista de cidades se já houver dados carregados
+  const totalCount = appState.get('totalCount');
+  if (totalCount > 0) {
+    loadCities();
+  }
 };
 
-// ==================== WEB WORKERS - CARREGAMENTO PARALELO ====================
+// ==================== STATUS DA MEMÓRIA ====================
 
-/**
- * Carrega todas as cidades usando Web Workers
- */
-const loadAllCitiesParallel = async () => {
+const updateMemoryStatus = () => {
+  const statusEl = document.getElementById('memory-status');
+  const cities = appState.get('allCities');
+  const btnSalvar = document.getElementById('btn-salvar');
+  const btnLixo = document.getElementById('btn-lixo');
+  const btnRunKmeans = document.getElementById('btn-run-kmeans');
+  
+  if (cities.length > 0) {
+    statusEl.className = 'json-status exists';
+    statusEl.innerHTML = `✅ <strong>${cities.length}</strong> cidades na memória`;
+    btnSalvar.disabled = false;
+    btnLixo.disabled = false;
+    btnRunKmeans.disabled = false;
+  } else {
+    statusEl.className = 'json-status not-exists';
+    statusEl.innerHTML = `⚠️ Nenhuma cidade na memória. Use "Iniciar" ou "Carregar".`;
+    btnSalvar.disabled = true;
+    btnLixo.disabled = true;
+    btnRunKmeans.disabled = true;
+  }
+};
+
+// ==================== INICIAR (Baixar da API → Memória) ====================
+
+const iniciarDownload = async () => {
   const statusEl = document.getElementById('kmeans-status');
   const progressContainer = document.getElementById('progress-container');
   const progressFill = document.getElementById('progress-fill');
   const progressText = document.getElementById('progress-text');
-  const btnLoadAll = document.getElementById('btn-load-all');
-  const btnRunKmeans = document.getElementById('btn-run-kmeans');
+  const btnIniciar = document.getElementById('btn-iniciar');
 
-  btnLoadAll.disabled = true;
+  btnIniciar.disabled = true;
   progressContainer.style.display = 'flex';
-  statusEl.textContent = 'Obtendo informações do dataset...';
+  
+  const TARGET_CITIES = 10000;
+  const BATCH_SIZE = 10; // Buscar de 10 em 10 (requisito do professor)
+  
+  statusEl.textContent = `Baixando ${TARGET_CITIES} cidades da API GeoDB (10 em 10)...`;
 
-  try {
-    // Obter total de cidades
-    const metadata = await fetchMetadata();
-    const totalCities = metadata.totalCities;
-    const totalPages = Math.ceil(totalCities / 100); // 100 por página para carregar mais rápido
+  // Usar worker com paginação por cursor
+  const worker = new Worker('workers/fetchWorker.js');
 
-    statusEl.textContent = `Carregando ${totalCities} cidades com Web Workers...`;
-
-    // Criar workers
-    const NUM_WORKERS = 4;
-    const workers = [];
-    const results = [];
-    let completedWorkers = 0;
-    let loadedCities = 0;
-
-    // Dividir páginas entre workers (forma intercalada para não seguir ordem)
-    const pageDistribution = Array.from({ length: NUM_WORKERS }, () => []);
-    for (let i = 0; i < totalPages; i++) {
-      pageDistribution[i % NUM_WORKERS].push(i);
-    }
-
-    return new Promise((resolve, reject) => {
-      for (let i = 0; i < NUM_WORKERS; i++) {
-        const worker = new Worker('workers/fetchWorker.js');
-        workers.push(worker);
-
-        worker.onmessage = (e) => {
-          if (e.data.type === 'progress') {
-            loadedCities += e.data.count;
-            const progress = Math.round((loadedCities / totalCities) * 100);
-            progressFill.style.width = `${progress}%`;
-            progressText.textContent = `${progress}%`;
-          } else if (e.data.type === 'complete') {
-            results.push(...e.data.cities);
-            completedWorkers++;
-
-            if (completedWorkers === NUM_WORKERS) {
-              // Todos os workers terminaram
-              appState.set('allCities', results);
-              statusEl.textContent = `✅ ${results.length} cidades carregadas com sucesso!`;
-              btnRunKmeans.disabled = false;
-              workers.forEach(w => w.terminate());
-              resolve(results);
-            }
-          } else if (e.data.type === 'error') {
-            reject(new Error(e.data.message));
-          }
-        };
-
-        worker.onerror = (error) => {
-          reject(error);
-        };
-
-        // Enviar páginas para o worker
-        worker.postMessage({
-          pages: pageDistribution[i],
-          baseUrl: API_BASE_URL,
-          limit: 100
-        });
+  return new Promise((resolve, reject) => {
+    worker.onmessage = (e) => {
+      if (e.data.type === 'progress') {
+        const progress = Math.min(Math.round((e.data.total / TARGET_CITIES) * 100), 100);
+        progressFill.style.width = `${progress}%`;
+        progressText.textContent = `${progress}% (${e.data.total} cidades)`;
+        statusEl.textContent = `Página ${e.data.page}: ${e.data.total} cidades baixadas...`;
+      } else if (e.data.type === 'complete') {
+        const cities = e.data.cities;
+        
+        // Guardar na memória (appState)
+        appState.set('allCities', cities);
+        
+        statusEl.textContent = `✅ ${cities.length} cidades baixadas e guardadas na memória!`;
+        updateMemoryStatus();
+        
+        btnIniciar.disabled = false;
+        progressContainer.style.display = 'none';
+        worker.terminate();
+        resolve(cities);
+      } else if (e.data.type === 'error') {
+        statusEl.textContent = `❌ Erro: ${e.data.message}`;
+        btnIniciar.disabled = false;
+        progressContainer.style.display = 'none';
+        worker.terminate();
+        reject(new Error(e.data.message));
       }
+    };
+
+    worker.onerror = (error) => {
+      statusEl.textContent = `❌ Erro no worker: ${error.message}`;
+      btnIniciar.disabled = false;
+      progressContainer.style.display = 'none';
+      worker.terminate();
+      reject(error);
+    };
+
+    // Iniciar carregamento via REST
+    worker.postMessage({
+      apiUrl: GEODB_REST_URL,
+      limit: BATCH_SIZE,
+      targetCount: TARGET_CITIES
     });
-  } catch (error) {
-    statusEl.textContent = `❌ Erro: ${error.message}`;
-    btnLoadAll.disabled = false;
-    progressContainer.style.display = 'none';
-  }
+  }).catch(error => {
+    console.error('Erro ao baixar cidades:', error);
+  });
 };
 
-// ==================== K-MEANS ====================
+// ==================== SALVAR (Memória → Arquivo JSON) ====================
 
-/**
- * Executa algoritmo K-means paralelizado
- */
+const salvarParaJson = () => {
+  const cities = appState.get('allCities');
+  
+  if (cities.length === 0) {
+    alert('Nenhuma cidade na memória. Use "Iniciar" ou "Carregar" primeiro.');
+    return;
+  }
+
+  const dataStr = JSON.stringify(cities, null, 2);
+  const blob = new Blob([dataStr], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `cidades_${cities.length}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+
+  document.getElementById('kmeans-status').textContent = 
+    `💾 JSON salvo: ${cities.length} cidades exportadas para arquivo.`;
+};
+
+// ==================== CARREGAR (Arquivo JSON → Memória) ====================
+
+const carregarDeJson = () => {
+  document.getElementById('file-input-json').click();
+};
+
+const handleFileLoad = (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  const statusEl = document.getElementById('kmeans-status');
+  statusEl.textContent = `Lendo arquivo ${file.name}...`;
+
+  const reader = new FileReader();
+  
+  reader.onload = (e) => {
+    try {
+      const cities = JSON.parse(e.target.result);
+      
+      if (!Array.isArray(cities)) {
+        throw new Error('O arquivo JSON deve conter um array de cidades.');
+      }
+      
+      appState.set('allCities', cities);
+      statusEl.textContent = `✅ ${cities.length} cidades carregadas do arquivo "${file.name}" para a memória!`;
+      updateMemoryStatus();
+    } catch (error) {
+      statusEl.textContent = `❌ Erro ao ler JSON: ${error.message}`;
+    }
+  };
+  
+  reader.onerror = () => {
+    statusEl.textContent = `❌ Erro ao ler o arquivo.`;
+  };
+  
+  reader.readAsText(file);
+  
+  // Limpar input para permitir carregar o mesmo arquivo novamente
+  event.target.value = '';
+};
+
+// ==================== LIXO (Limpar Memória) ====================
+
+const limparMemoria = () => {
+  appState.set('allCities', []);
+  
+  const statusEl = document.getElementById('kmeans-status');
+  statusEl.textContent = '🗑️ Memória limpa!';
+  
+  // Esconder resultados do K-means
+  const clustersSection = document.getElementById('clusters-section');
+  if (clustersSection) clustersSection.style.display = 'none';
+  
+  updateMemoryStatus();
+};
+
+// ==================== K-MEANS COM K WORKERS ====================
+
 const runKmeans = async () => {
   const k = parseInt(document.getElementById('num-clusters').value);
   const cities = appState.get('allCities');
@@ -376,37 +504,23 @@ const runKmeans = async () => {
   }
 
   btnRunKmeans.disabled = true;
-  statusEl.textContent = 'Iniciando K-means paralelizado...';
+  statusEl.textContent = `Iniciando K-means com ${k} workers (1 por cluster)...`;
 
   try {
-    const worker = new Worker('workers/kmeansWorker.js');
-
-    worker.onmessage = (e) => {
-      if (e.data.type === 'iteration') {
-        statusEl.textContent = `Iteração ${e.data.iteration}...`;
-      } else if (e.data.type === 'complete') {
-        const clusters = e.data.clusters;
-        statusEl.textContent = `✅ K-means concluído! ${e.data.iterations} iterações.`;
-        renderClusters(clusters, cities);
-        clustersSection.style.display = 'block';
-        worker.terminate();
-        btnRunKmeans.disabled = false;
-      }
-    };
-
-    worker.onerror = (error) => {
-      statusEl.textContent = `❌ Erro no K-means: ${error.message}`;
-      btnRunKmeans.disabled = false;
-    };
-
-    // Normalizar dados antes de enviar
+    // Normalizar dados
     const normalizedCities = normalizeCities(cities);
-
-    worker.postMessage({
-      cities: normalizedCities,
-      k: k,
-      maxIterations: 100
-    });
+    
+    // Inicializar centroides (K-means++)
+    const centroids = initializeCentroids(normalizedCities, k);
+    
+    // Executar K-means paralelo com K workers
+    const result = await runParallelKmeans(normalizedCities, centroids, k, 100);
+    
+    statusEl.textContent = `✅ K-means concluído! ${result.iterations} iterações com ${k} workers paralelos.`;
+    renderClusters(result.assignments, cities);
+    clustersSection.style.display = 'block';
+    btnRunKmeans.disabled = false;
+    
   } catch (error) {
     statusEl.textContent = `❌ Erro: ${error.message}`;
     btnRunKmeans.disabled = false;
@@ -417,20 +531,176 @@ const runKmeans = async () => {
  * Normaliza dados das cidades para K-means
  */
 const normalizeCities = (cities) => {
-  const lats = cities.map(c => c.latitude);
-  const lons = cities.map(c => c.longitude);
-  const pops = cities.map(c => c.population);
+  const lats = cities.map(c => c.latitude || 0);
+  const lons = cities.map(c => c.longitude || 0);
+  const pops = cities.map(c => c.population || 0);
 
   const minLat = Math.min(...lats), maxLat = Math.max(...lats);
   const minLon = Math.min(...lons), maxLon = Math.max(...lons);
   const minPop = Math.min(...pops), maxPop = Math.max(...pops);
 
-  return cities.map(city => ({
+  return cities.map((city, index) => ({
     ...city,
-    normalizedLat: (city.latitude - minLat) / (maxLat - minLat || 1),
-    normalizedLon: (city.longitude - minLon) / (maxLon - minLon || 1),
-    normalizedPop: (city.population - minPop) / (maxPop - minPop || 1)
+    index,
+    normalizedLat: (lats[index] - minLat) / (maxLat - minLat || 1),
+    normalizedLon: (lons[index] - minLon) / (maxLon - minLon || 1),
+    normalizedPop: (pops[index] - minPop) / (maxPop - minPop || 1)
   }));
+};
+
+/**
+ * Inicializa centroides usando K-means++
+ */
+const initializeCentroids = (cities, k) => {
+  const centroids = [];
+  
+  // Primeiro centróide aleatório
+  const firstIndex = Math.floor(Math.random() * cities.length);
+  centroids.push({
+    lat: cities[firstIndex].normalizedLat,
+    lon: cities[firstIndex].normalizedLon,
+    pop: cities[firstIndex].normalizedPop
+  });
+  
+  // Selecionar demais centroides com probabilidade proporcional à distância
+  while (centroids.length < k) {
+    const distances = cities.map(city => {
+      const minDist = Math.min(...centroids.map(c => 
+        Math.sqrt(
+          Math.pow(city.normalizedLat - c.lat, 2) +
+          Math.pow(city.normalizedLon - c.lon, 2) +
+          Math.pow(city.normalizedPop - c.pop, 2)
+        )
+      ));
+      return minDist * minDist;
+    });
+    
+    const totalDist = distances.reduce((sum, d) => sum + d, 0);
+    let random = Math.random() * totalDist;
+    
+    for (let i = 0; i < cities.length; i++) {
+      random -= distances[i];
+      if (random <= 0) {
+        centroids.push({
+          lat: cities[i].normalizedLat,
+          lon: cities[i].normalizedLon,
+          pop: cities[i].normalizedPop
+        });
+        break;
+      }
+    }
+  }
+  
+  return centroids;
+};
+
+/**
+ * Executa K-means paralelo com K workers
+ * Cada worker processa um cluster
+ */
+const runParallelKmeans = async (cities, initialCentroids, k, maxIterations) => {
+  let centroids = [...initialCentroids];
+  let assignments = new Array(cities.length).fill(0);
+  let iteration = 0;
+  let converged = false;
+
+  const statusEl = document.getElementById('kmeans-status');
+
+  while (iteration < maxIterations && !converged) {
+    statusEl.textContent = `Iteração ${iteration + 1}/${maxIterations} com ${k} workers...`;
+    
+    // FASE 1: Atribuição paralela - cada worker calcula distâncias para seu centróide
+    const workerResults = await Promise.all(
+      centroids.map((centroid, clusterId) => 
+        runClusterWorker(cities, centroid, clusterId)
+      )
+    );
+
+    // Combinar resultados - cada cidade vai para o cluster com menor distância
+    const newAssignments = cities.map((_, cityIndex) => {
+      let minDist = Infinity;
+      let bestCluster = 0;
+      
+      workerResults.forEach((result, clusterId) => {
+        if (result.distances[cityIndex] < minDist) {
+          minDist = result.distances[cityIndex];
+          bestCluster = clusterId;
+        }
+      });
+      
+      return bestCluster;
+    });
+
+    // FASE 2: Recalcular centroides
+    const newCentroids = [];
+    for (let i = 0; i < k; i++) {
+      const clusterCities = cities.filter((_, index) => newAssignments[index] === i);
+      
+      if (clusterCities.length > 0) {
+        newCentroids.push({
+          lat: clusterCities.reduce((sum, c) => sum + c.normalizedLat, 0) / clusterCities.length,
+          lon: clusterCities.reduce((sum, c) => sum + c.normalizedLon, 0) / clusterCities.length,
+          pop: clusterCities.reduce((sum, c) => sum + c.normalizedPop, 0) / clusterCities.length
+        });
+      } else {
+        newCentroids.push(centroids[i]);
+      }
+    }
+
+    // Verificar convergência
+    converged = centroids.every((c, i) => {
+      const dist = Math.sqrt(
+        Math.pow(c.lat - newCentroids[i].lat, 2) +
+        Math.pow(c.lon - newCentroids[i].lon, 2) +
+        Math.pow(c.pop - newCentroids[i].pop, 2)
+      );
+      return dist < 0.0001;
+    });
+
+    centroids = newCentroids;
+    assignments = newAssignments;
+    iteration++;
+  }
+
+  return { assignments, iterations: iteration, converged };
+};
+
+/**
+ * Executa um worker para calcular distâncias de todas as cidades a um centróide
+ */
+const runClusterWorker = (cities, centroid, clusterId) => {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker('workers/kmeansWorker.js');
+    
+    worker.onmessage = (e) => {
+      if (e.data.type === 'distances') {
+        worker.terminate();
+        resolve({
+          clusterId,
+          distances: e.data.distances
+        });
+      } else if (e.data.type === 'error') {
+        worker.terminate();
+        reject(new Error(e.data.message));
+      }
+    };
+    
+    worker.onerror = (error) => {
+      worker.terminate();
+      reject(error);
+    };
+    
+    worker.postMessage({
+      type: 'calculateDistances',
+      cities: cities.map(c => ({
+        normalizedLat: c.normalizedLat,
+        normalizedLon: c.normalizedLon,
+        normalizedPop: c.normalizedPop
+      })),
+      centroid,
+      clusterId
+    });
+  });
 };
 
 /**
@@ -440,7 +710,6 @@ const renderClusters = (assignments, cities) => {
   const container = document.getElementById('clusters-container');
   const clusterMap = new Map();
 
-  // Agrupar cidades por cluster
   assignments.forEach((clusterId, index) => {
     if (!clusterMap.has(clusterId)) {
       clusterMap.set(clusterId, []);
@@ -448,16 +717,26 @@ const renderClusters = (assignments, cities) => {
     clusterMap.set(clusterId, [...clusterMap.get(clusterId), cities[index]]);
   });
 
-  // Cores para os clusters
   const colors = ['#e74c3c', '#3498db', '#2ecc71', '#f39c12', '#9b59b6', 
-                  '#1abc9c', '#e67e22', '#34495e', '#16a085', '#c0392b'];
+                  '#1abc9c', '#e67e22', '#34495e', '#16a085', '#c0392b',
+                  '#8e44ad', '#27ae60', '#d35400', '#2c3e50', '#f1c40f',
+                  '#7f8c8d', '#c0392b', '#2980b9', '#16a085', '#8e44ad'];
+
+  // Ordenar clusters em ordem crescente (1 ao N)
+  const sortedClusters = [...clusterMap.entries()].sort((a, b) => a[0] - b[0]);
+
+  // Guardar dados dos clusters para o modal
+  window._clusterData = new Map();
 
   let html = '';
-  clusterMap.forEach((clusterCities, clusterId) => {
+  sortedClusters.forEach(([clusterId, clusterCities]) => {
     const color = colors[clusterId % colors.length];
-    const avgLat = (clusterCities.reduce((sum, c) => sum + c.latitude, 0) / clusterCities.length).toFixed(2);
-    const avgLon = (clusterCities.reduce((sum, c) => sum + c.longitude, 0) / clusterCities.length).toFixed(2);
-    const avgPop = formatPopulation(clusterCities.reduce((sum, c) => sum + c.population, 0) / clusterCities.length);
+    const avgLat = (clusterCities.reduce((sum, c) => sum + (c.latitude || 0), 0) / clusterCities.length).toFixed(2);
+    const avgLon = (clusterCities.reduce((sum, c) => sum + (c.longitude || 0), 0) / clusterCities.length).toFixed(2);
+    const avgPop = formatPopulation(clusterCities.reduce((sum, c) => sum + (c.population || 0), 0) / clusterCities.length);
+    const preview = clusterCities.slice(0, 5);
+
+    window._clusterData.set(clusterId, clusterCities);
 
     html += `
       <div class="cluster-card" style="border-left-color: ${color}">
@@ -466,26 +745,83 @@ const renderClusters = (assignments, cities) => {
           Centróide: Lat ${avgLat}, Lon ${avgLon}, Pop média: ${avgPop}
         </div>
         <div class="cluster-cities">
-          ${clusterCities.slice(0, 20).map(c => `<span>${c.name}</span>`).join('')}
-          ${clusterCities.length > 20 ? `<span>... +${clusterCities.length - 20} cidades</span>` : ''}
+          ${preview.map(c => `<span>${c.name}</span>`).join('')}
+          ${clusterCities.length > 5 ? `<span class="more-count">... +${clusterCities.length - 5} cidades</span>` : ''}
         </div>
+        <button class="btn-ver-mais" data-cluster-id="${clusterId}" style="border-left-color: ${color}">
+           Ver todas as ${clusterCities.length} cidades
+        </button>
       </div>
     `;
   });
 
   container.innerHTML = html;
+
+  // Event listeners para botões "Ver mais"
+  container.querySelectorAll('.btn-ver-mais').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const cId = parseInt(e.target.dataset.clusterId);
+      openClusterModal(cId, colors[cId % colors.length]);
+    });
+  });
+};
+
+/**
+ * Abre o modal com todas as cidades de um cluster
+ */
+const openClusterModal = (clusterId, color) => {
+  const clusterCities = window._clusterData.get(clusterId);
+  if (!clusterCities) return;
+
+  const overlay = document.getElementById('modal-overlay');
+  const title = document.getElementById('modal-title');
+  const body = document.getElementById('modal-body');
+
+  title.textContent = `Cluster ${clusterId + 1} \u2014 ${clusterCities.length} cidades`;
+  title.style.borderLeftColor = color;
+
+  body.innerHTML = clusterCities
+    .map(c => `<div class="modal-city-item">
+      <strong>${c.name}</strong>
+      <span>${c.country || ''} | Pop: ${formatPopulation(c.population)} | Lat: ${(c.latitude || 0).toFixed(2)}, Lon: ${(c.longitude || 0).toFixed(2)}</span>
+    </div>`)
+    .join('');
+
+  overlay.style.display = 'flex';
+  document.body.style.overflow = 'hidden';
+};
+
+const closeClusterModal = () => {
+  document.getElementById('modal-overlay').style.display = 'none';
+  document.body.style.overflow = '';
 };
 
 // ==================== INICIALIZAÇÃO ====================
 
 const init = () => {
-  // Event listeners
+  // Event listeners para paginação
+  document.getElementById('btn-fetch-cities').addEventListener('click', fetchFirstPage);
   document.getElementById('btn-search').addEventListener('click', search);
   document.getElementById('btn-prev').addEventListener('click', prevPage);
   document.getElementById('btn-next').addEventListener('click', nextPage);
   document.getElementById('btn-clear-selected').addEventListener('click', clearSelection);
-  document.getElementById('btn-load-all').addEventListener('click', loadAllCitiesParallel);
+  
+  // Botões da seção K-means
+  document.getElementById('btn-iniciar').addEventListener('click', iniciarDownload);
+  document.getElementById('btn-salvar').addEventListener('click', salvarParaJson);
+  document.getElementById('btn-carregar').addEventListener('click', carregarDeJson);
+  document.getElementById('file-input-json').addEventListener('change', handleFileLoad);
+  document.getElementById('btn-lixo').addEventListener('click', limparMemoria);
   document.getElementById('btn-run-kmeans').addEventListener('click', runKmeans);
+
+  // Modal
+  document.getElementById('modal-close').addEventListener('click', closeClusterModal);
+  document.getElementById('modal-overlay').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeClusterModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeClusterModal();
+  });
 
   // Delegação de eventos para botões de cidade
   document.getElementById('cities-list').addEventListener('click', handleCityAction);
@@ -496,10 +832,15 @@ const init = () => {
     if (e.key === 'Enter') search();
   });
 
-  // Carregar cidades iniciais
-  loadCities();
+  // Restaurar cidades selecionadas do localStorage
+  const savedCities = loadFromLocalStorage();
+  appState.set('selectedCities', savedCities);
+
+  // Atualizar status da memória
+  updateMemoryStatus();
+
+  // NÃO carregar cidades automaticamente - usuário deve clicar no botão
   renderSelectedCities();
 };
 
-// Iniciar quando DOM estiver pronto
 document.addEventListener('DOMContentLoaded', init);
