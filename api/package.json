@@ -1,0 +1,17 @@
+{
+  "name": "api-geo-cities",
+  "version": "1.0.0",
+  "description": "API REST própria para fornecimento de dados geográficos de cidades",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "keywords": ["api", "cities", "geodb", "express"],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5"
+  }
+}
