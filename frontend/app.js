@@ -15,6 +15,7 @@ const createState = () => {
     totalCount: 0,
     selectedCities: [],
     allCities: [],
+    lastLoadedCities: [], // Cidades da página atual (para re-render local)
     isLoadingAll: false
   };
 
@@ -209,6 +210,7 @@ const loadCities = async () => {
     });
 
     appState.set('totalCount', result.metadata.totalCount);
+    appState.set('lastLoadedCities', result.data);
     
     renderCitiesList(result.data);
     updatePagination();
@@ -218,6 +220,17 @@ const loadCities = async () => {
       `<p style="color: red;">Erro ao carregar cidades: ${error.message}</p>`;
   } finally {
     setLoading(false);
+  }
+};
+
+/**
+ * Re-renderiza a lista de cidades atual sem chamar a API novamente.
+ * Usado ao selecionar/remover para atualizar os botões.
+ */
+const refreshCitiesList = () => {
+  const cities = appState.get('lastLoadedCities');
+  if (cities.length > 0) {
+    renderCitiesList(cities);
   }
 };
 
@@ -253,7 +266,7 @@ const handleCityAction = (event) => {
         appState.set('selectedCities', newSelected);
         saveToLocalStorage(newSelected);
         renderSelectedCities();
-        loadCities();
+        refreshCitiesList();
       }
     }
   } else if (action === 'remove') {
@@ -261,7 +274,7 @@ const handleCityAction = (event) => {
     appState.set('selectedCities', newSelected);
     saveToLocalStorage(newSelected);
     renderSelectedCities();
-    loadCities();
+    refreshCitiesList();
   }
 };
 
@@ -302,12 +315,7 @@ const clearSelection = () => {
   appState.set('selectedCities', []);
   saveToLocalStorage([]);
   renderSelectedCities();
-  
-  // Atualizar lista de cidades se já houver dados carregados
-  const totalCount = appState.get('totalCount');
-  if (totalCount > 0) {
-    loadCities();
-  }
+  refreshCitiesList();
 };
 
 // ==================== STATUS DA MEMÓRIA ====================
