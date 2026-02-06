@@ -9,7 +9,8 @@ Projeto acadêmico que implementa:
 - **Consumo da API GeoDB Cities** via RapidAPI (REST, paginação offset/limit)
 - **Servidor proxy** Node.js/Express para evitar CORS e inserir chave da API
 - **Frontend** com interface de dois painéis (resultados + seleção de cidades)
-- **Web Workers** para carregamento em lote (10 em 10) e processamento assíncrono
+- **4 Web Workers paralelos** para carregamento em lote (10 em 10) com fila centralizada
+- **Processamento assíncrono** com protocolo de comunicação Worker ↔ Main Thread
 - **Algoritmo K-means** implementado do zero, paralelizado com K Web Workers
 - **Paradigma Funcional** — funções puras, imutabilidade, composição
 
@@ -81,6 +82,30 @@ A chave da RapidAPI está configurada em [api/server.js](api/server.js). Para us
 'x-rapidapi-key': 'SUA_CHAVE_AQUI'
 ```
 
+## 🔄 Web Workers Paralelos (Fetch)
+
+A obtenção de dados é realizada de forma **paralela** com **4 Web Workers** simultâneos:
+
+```
+Main Thread (coordenador)
+├── Worker 0: offsets [0, 40, 80, 120, ...]
+├── Worker 1: offsets [10, 50, 90, 130, ...]
+├── Worker 2: offsets [20, 60, 100, 140, ...]
+└── Worker 3: offsets [30, 70, 110, 150, ...]
+```
+
+### Protocolo de Comunicação
+
+| Direção | Mensagem | Descrição |
+|---------|----------|-----------|
+| Worker → Main | `requestFetch` | Worker solicita permissão para buscar |
+| Main → Worker | `fetchApproved` | Main libera (1 por vez, respeitando rate limit) |
+| Worker → Main | `pageResult` | Resultado de uma página de 10 cidades |
+| Worker → Main | `workerComplete` | Worker finalizou todos os seus offsets |
+| Main → Worker | `stop` | Abortar (alvo de 10.000 atingido) |
+
+Os offsets são distribuídos de forma **intercalada** entre os Workers. Uma **fila centralizada** no Main Thread garante que apenas 1 requisição por vez seja enviada à API (respeitando o rate limit de ~1 req/seg).
+
 ## 🧮 Algoritmo K-means
 
 Implementação explícita do K-means com:
@@ -108,13 +133,13 @@ Implementação explícita do K-means com:
 ### Seção K-means
 | Botão | Ação |
 |-------|------|
-| **Iniciar** | Baixa cidades da API (10 em 10 via Worker) e guarda na memória |
+| **Iniciar** | Baixa cidades da API (10 em 10) usando **4 Workers paralelos** e guarda na memória |
 | **Salvar** | Exporta os dados da memória para um arquivo `.json` |
 | **Carregar** | Importa um arquivo `.json` para a memória (sem precisar da API) |
 | **Lixo** | Limpa os dados da memória |
 | **Executar K-means** | Roda o algoritmo com K workers paralelos |
 
-> **Nota:** O plano gratuito da RapidAPI permite ~1 req/seg. Para baixar 10.000 cidades de 10 em 10, leva ~18 min. Use **Salvar/Carregar** para evitar re-download.
+> **Nota:** O plano gratuito da RapidAPI permite ~1 req/seg. Os 4 Workers compartilham uma fila centralizada que respeita esse rate limit (1.1s entre requisições). Para baixar 10.000 cidades de 10 em 10, leva ~18 min. Use **Salvar/Carregar** para evitar re-download.
 
 ## 📁 Estrutura do Projeto
 
@@ -131,8 +156,8 @@ API-K-means/
 │   ├── app.js             # Lógica do frontend (REST + offset)
 │   ├── server.js          # Servidor de arquivos estáticos
 │   └── workers/
-│       ├── fetchWorker.js   # Carregamento em lote via REST
-│       └── kmeansWorker.js  # K-means paralelizado
+│       ├── fetchWorker.js   # Worker paralelo (4 instâncias) com protocolo de fila
+│       └── kmeansWorker.js  # K-means paralelizado (K instâncias)
 ├── requisitos/
 │   ├── requisitos.txt     # Requisitos do projeto
 │   ├── trabalho.txt       # Descrição do trabalho
@@ -147,7 +172,7 @@ API-K-means/
 - ✅ Consumo da API GeoDB Cities (RapidAPI) via proxy
 - ✅ Busca de cidades por nome (paginação offset/limit)
 - ✅ Seleção de cidades para análise
-- ✅ Download em lote (10 em 10) com Web Worker
+- ✅ Download em lote (10 em 10) com **4 Web Workers paralelos** e fila centralizada
 - ✅ Salvar/Carregar dados em JSON (evitar re-download)
 - ✅ Agrupamento K-means paralelizado com K workers
 - ✅ Modal para visualização detalhada de clusters
